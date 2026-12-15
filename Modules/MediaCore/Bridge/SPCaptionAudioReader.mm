@@ -1,5 +1,6 @@
 // Independent audio decoding and resampling for caption generation.
 #import "SPCaptionAudioReader.h"
+#include "SPCaptionSourceEnd.h"
 #include "SPRuntimeGates.hpp"
 
 #include <atomic>
@@ -146,6 +147,15 @@ static int64_t spCapIOSeek(void *opaque, int64_t offset, int whence) {
                                 userInfo:@{NSLocalizedDescriptionKey: @(detail)}];
 }
 
+// An EOF that is not the real end of the media (truncated or still growing):
+// report it so the engine never publishes a partial result as complete.
+- (BOOL)recordSourceEndIfIncomplete {
+    SPCaptionSourceEnd end = spCapSourceEndState(_fd, _fileSize);
+    if (end == SPCaptionSourceEndComplete || _abort.load()) return NO;
+    _lastError = [NSError errorWithDomain:SPCaptionSourceErrorDomain code:end userInfo:nil];
+    return YES;
+}
+
 - (void)recordOpenError:(int)code {
     [self recordError:code];
     if (!_abort.load()) { _openFailed = true; _openError = _lastError; }
@@ -252,7 +262,7 @@ static int64_t spCapIOSeek(void *opaque, int64_t offset, int whence) {
         av_dict_set(&opts, "reconnect", "1", 0);
         av_dict_set(&opts, "reconnect_streamed", "1", 0);
         av_dict_set(&opts, "reconnect_delay_max", "5", 0);
-        av_dict_set(&opts, "user_agent", "KhuaPlayer/0.7.0", 0);
+        av_dict_set(&opts, "user_agent", "KhuaPlayer/0.9.1", 0);
         av_dict_set(&opts, "scan_all_pmts", "0", 0);
         int ret = avformat_open_input(&c, _path.UTF8String, nullptr, &opts);
         av_dict_free(&opts);
@@ -607,6 +617,7 @@ static int64_t spCapIOSeek(void *opaque, int64_t offset, int whence) {
         if (n > 0 && nextPos >= 0) emit((const int16_t *)_convBuf, n, nextPos);
     }
     if (_abort.load()) return nil;
+    if (eof && [self recordSourceEndIfIncomplete]) return nil;
     if (timelineUnknown && maxWritten < totalSamples) {
         [self recordError:AVERROR_INVALIDDATA]; return nil;
     }

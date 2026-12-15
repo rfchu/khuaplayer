@@ -1,25 +1,24 @@
-## What's New in Khua Player 0.7.0 (Build 12)
+## What's New in Khua Player 0.9.1 (Build 16)
 
-### 🌐 Open URL Network Video Streaming
-- **Direct Network Playback**: Added support for streaming online video URLs (`http://`, `https://`, `rtmp://`, `rtsp://`) via `⌘ + U` or menu item **File -> Open Network URL...**.
-- **High-Performance Streaming**: Leverages native libavformat network I/O with automatic reconnect (`reconnect_streamed`), 10-second request timeouts, and streaming buffer management.
+### ⬆️ Merged Upstream Khua Player 0.7.0 – 0.9.0
+- **Native Dolby Vision Playback**: Improved Dolby Vision RPU processing, thumbnails, orientation handling, faster video opening, and Motion+ compatibility.
+- **Blu-ray PGS Subtitles**: Added support for external `.sup` files and embedded PGS tracks in MKV and M2TS videos.
+- **External Subtitle Autoload Switch**: Added a Subtitles menu toggle to turn automatic loading of external subtitles on or off.
+- **Sync & Reliability Improvements**: Better audio/video sync when seeking, changing speed, or opening TS/AVI/MKV/MPEG/RMVB files, plus fixes for UTF-16/ASS subtitles.
+- **Enhanced AI Caption Controls**: Audio-language selection, retry on transient read failures, and wait/stop controls when switching videos.
 
-### 🎙️ AI Subtitle Generation for Network Streams
-- **Speech & Translation**: Generate real-time subtitles and translations for network streaming video on macOS using Apple's SpeechAnalyzer.
-- **Sandboxed Subtitle Caching**: Subtitles generated for network videos are automatically saved in the private sandbox cache (`~/Library/Caches/app.khua.player/Captions/`).
-- **Dynamic Token Stripping**: Normalizes URLs and strips CDN dynamic authentication tokens (e.g. `token`, `expires`, `auth_key`, `sign`) to reliably compute persistent SHA-256 media keys.
-- **Auto-Discovery & Instant Reuse**: Re-opening previously played network URLs automatically discovers and loads existing cached `.srt` subtitles without re-transcription.
-- **Export Subtitles**: Added **Subtitles -> Export Subtitle...** (`menu.captions.exportSubtitle`) to allow exporting active subtitles to local `.srt` files via `NSSavePanel`.
-- **Background Completion Notifications**: Integrated macOS Notification Center (`UNUserNotificationCenter`) to notify users when unattended background transcription finishes.
-- **Window Close Perception & Control**: Prompts users upon closing playback windows with active transcription, allowing seamless background execution or stopping with partial progress saved.
-- **Partial Subtitle Preservation**: Interrupted tasks or quitting now preserves recognized segments into `.part.srt` instead of discarding progress.
-- **Automatic Quota Pruning**: Background LRU and age-based pruning cleans up cached network subtitles older than 30 days or exceeding 100MB disk usage.
+### 🌐 Open URL Network Video Streaming (Fork Enhancements)
+- **Direct Network Playback**: Stream `http://`, `https://`, `rtmp://`, and `rtsp://` URLs via `⌘ + U` or **File -> Open Network URL...** with native libavformat network I/O and reconnect handling.
+- **AI Subtitles for Network Streams**: On-device speech transcription and translation for online videos with resilient reader reopen support.
+- **Sandboxed Subtitle Caching**: Automatic SHA-256 canonical URL fingerprinting (stripping volatile CDN tokens) under `~/Library/Caches/.../Captions/`, with instant cache reuse on reopen and LRU/age pruning.
+- **Export Subtitles**: Save active subtitles to local `.srt` files via **Subtitles -> Export Subtitle...**.
+- **Background Completion Notifications & Partial Saving**: macOS Notification Center alerts (`UNUserNotificationCenter`) when background transcription finishes, window close confirmation prompts, and `*.part.srt` draft preservation on cancellation or exit.
 
 ### 🌍 Localization
-- All new network playback, Open URL dialog, and subtitle export features are fully localized across all **17 supported languages** (`de`, `en`, `es`, `fr`, `id`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `ru`, `th`, `tr`, `vi`, `zh-Hans`, `zh-Hant`).
+- Fully localized across all **17 supported languages** (410 keys x 17 locales).
 
 ---
 
 ### Assets
-- `Khua-0.7.0.dmg`: macOS Disk Image (drag-and-drop installer)
-- `Khua-0.7.0.zip`: Standalone application zip archive
+- `Khua-0.9.1.dmg`: macOS Disk Image (drag-and-drop installer)
+- `Khua-0.9.1.zip`: Standalone application zip archive

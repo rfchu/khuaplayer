@@ -1,5 +1,6 @@
 // Independent windowed reading of embedded text subtitles.
 #import "SPCaptionSubtitleReader.h"
+#include "SPCaptionSourceEnd.h"
 #include <unistd.h>
 #include "SPRuntimeGates.hpp"
 
@@ -134,6 +135,15 @@ static int64_t spCapSubSeek(void *opaque, int64_t offset, int whence) {
                                 userInfo:@{NSLocalizedDescriptionKey: @(detail)}];
 }
 
+// An EOF that is not the real end of the media (truncated or still growing):
+// report it so the engine never publishes a partial result as complete.
+- (BOOL)recordSourceEndIfIncomplete {
+    SPCaptionSourceEnd end = spCapSourceEndState(_fd, _fileSize);
+    if (end == SPCaptionSourceEndComplete || _abort.load()) return NO;
+    _lastError = [NSError errorWithDomain:SPCaptionSourceErrorDomain code:end userInfo:nil];
+    return YES;
+}
+
 - (void)recordOpenError:(int)code {
     [self recordError:code];
     if (!_abort.load()) { _openFailed = true; _openError = _lastError; }
@@ -201,7 +211,7 @@ static int64_t spCapSubSeek(void *opaque, int64_t offset, int whence) {
         av_dict_set(&opts, "reconnect", "1", 0);
         av_dict_set(&opts, "reconnect_streamed", "1", 0);
         av_dict_set(&opts, "reconnect_delay_max", "5", 0);
-        av_dict_set(&opts, "user_agent", "KhuaPlayer/0.7.0", 0);
+        av_dict_set(&opts, "user_agent", "KhuaPlayer/0.9.1", 0);
         av_dict_set(&opts, "scan_all_pmts", "0", 0);
         int ret = avformat_open_input(&c, _path.UTF8String, nullptr, &opts);
         av_dict_free(&opts);
@@ -360,6 +370,7 @@ static NSString *spCapSubPlainText(enum AVCodecID codec, const uint8_t *data, in
             av_packet_unref(_pkt);
             if (r == AVERROR_INVALIDDATA && ++demuxErrors < 256) continue;
             if (r != AVERROR_EOF) { _cursorValid = false; [self recordError:r]; return nil; }
+            if ([self recordSourceEndIfIncomplete]) { _cursorValid = false; return nil; }
             _cursorEOF = true; break;
         }
         demuxErrors = 0;

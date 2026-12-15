@@ -146,7 +146,30 @@ final class CaptionsController: NSObject {
             }
             return
         }
+#if SP_APP_STORE
+
+        let directory = context.mediaURL.deletingLastPathComponent()
+        let generation = sessionGeneration
+        func requestGrant() {
+            SPFolderGrants.requestAccess(to: directory, message: L("access.folder.captionsMessage"),
+                                         window: context.window) { [weak self] granted in
+                guard granted, let self, self.sessionGeneration == generation else { return }
+                self.presentSheet(context: context)
+            }
+        }
+
+        SPFolderGrants.checkAccess(path: directory.path) { [weak self] accessible in
+            guard let self, self.sessionGeneration == generation else { return }
+            if accessible {
+                self.presentSheet(context: context)
+            } else {
+                requestGrant()
+            }
+        }
+        return
+#else
         presentSheet(context: context)
+#endif
     }
 
     func menuTitle(forMedia url: URL?) -> String { center.menuTitle(forMedia: url) }
@@ -206,8 +229,13 @@ final class CaptionsController: NSObject {
             self?.cancelInterfaceWork()
         })
         interfaceTask = _Concurrency.Task { @MainActor [weak self] in
-            let locales = await CaptionTranscriber.supportedLocales()
-            let targets = await CaptionTranslator.supportedLanguages()
+            // Either list may time out if its system service hangs; show what is
+            // available, and only report the service when neither answered.
+            var serviceError: Error?
+            let locales: [Locale]
+            do { locales = try await CaptionTranscriber.supportedLocales() } catch { locales = []; serviceError = error }
+            let targets: [Locale.Language]
+            do { targets = try await CaptionTranslator.supportedLanguages() } catch { targets = []; serviceError = error }
             let sidecars = await CaptionSubtitleFiles.sidecars(for: context.mediaURL, shouldPause: { !CaptionProbeRegistry.idle() })
             guard let self, gen == self.sessionGeneration, self.interfaceRequestID == requestID,
                   !_Concurrency.Task.isCancelled else { return }
@@ -215,7 +243,8 @@ final class CaptionsController: NSObject {
             self.interfaceRequestID = nil
             self.hideStatus()
             guard !locales.isEmpty || !targets.isEmpty else {
-                self.presentError(L("captions.error.unavailable"), in: context.window)
+                let message = serviceError.map { CaptionTaskCenter.failureReason($0) } ?? L("captions.error.unavailable")
+                self.presentError(message, in: context.window)
                 return
             }
             var sources: [SubtitleSource] = context.embeddedTextTracks.map { .embedded(index: $0.index, title: $0.title) }
@@ -261,12 +290,12 @@ final class CaptionsController: NSObject {
         guard !parts.isEmpty else { return }
         let target = parts.count > 1 ? Locale.Language(identifier: parts[1]) : nil
         if parts[0].hasPrefix("file:"), let target {
-            startSubtitle(source: .file(URL(fileURLWithPath: String(parts[0].dropFirst(5)))), target: target, context: context)
+            startSubtitle(source: .file(URL(fileURLWithPath: String(parts[0].dropFirst(5)))), target: target, context: context, interactive: false)
         } else if parts[0].hasPrefix("sub:"), let idx = Int(parts[0].dropFirst(4)), let target {
             let title = context.embeddedTextTracks.first { $0.index == idx }?.title ?? "#\(idx)"
-            startSubtitle(source: .embedded(index: idx, title: title), target: target, context: context)
+            startSubtitle(source: .embedded(index: idx, title: title), target: target, context: context, interactive: false)
         } else {
-            startSpeech(locale: parts[0] == "auto" ? nil : Locale(identifier: parts[0]), target: target, context: context)
+            startSpeech(locale: Locale(identifier: parts[0]), target: target, context: context, interactive: false)
         }
     }
 
@@ -276,7 +305,8 @@ final class CaptionsController: NSObject {
     }
 
     /// Capture values on enqueue; reading, detection and installation all use the sole execution slot.
-    private func startSubtitle(source: SubtitleSource, target: Locale.Language, context: MediaContext) {
+    private func startSubtitle(source: SubtitleSource, target: Locale.Language, context: MediaContext,
+                               interactive: Bool = true) {
         let initial = Self.configuration(for: context, sourceLocale: Locale(identifier: "und"), target: target)
         let request = CaptionTaskCenter.Task(mediaURL: context.mediaURL, languageLabel: Self.languageName(target)) { task in
             CaptionTaskCenter.shared.preparationChanged(task, message: L("captions.status.preparing"))
@@ -307,54 +337,32 @@ final class CaptionsController: NSObject {
                 return .notNeeded(L("captions.status.subtitleSameLanguage", Self.languageName(target)))
             }
             config.sourceLocale = srcLocale
-            try await Self.ensureTranslationInstalled(source: Locale.Language(identifier: sourceTag), target: target,
-                                                       window: task.presentationWindow)
+            try await Self.ensureTranslationInstalled(source: Locale.Language(identifier: sourceTag), target: target, task: task)
             return .ready(config)
         }
-        submit(request, context: context)
+        submit(request, context: context, interactive: interactive)
     }
 
-    private func startSpeech(locale: Locale?, target: Locale.Language?, context: MediaContext) {
-        let initial = Self.configuration(for: context, sourceLocale: locale ?? Locale(identifier: "und"), target: target)
-        let label = locale.map { Self.languageLabel(sourceLocale: $0, target: target) } ?? L("captions.language.auto")
+    /// The user always chooses the audio language; the system offers no spoken-language identification.
+    private func startSpeech(locale source: Locale, target: Locale.Language?, context: MediaContext,
+                             interactive: Bool = true) {
+        let initial = Self.configuration(for: context, sourceLocale: source, target: target)
+        let label = Self.languageLabel(sourceLocale: source, target: target)
         let request = CaptionTaskCenter.Task(mediaURL: context.mediaURL, languageLabel: label) { task in
             var config = initial
-            var source = locale
-            if source == nil {
-                CaptionTaskCenter.shared.preparationChanged(task, message: L("captions.status.detecting"))
-                let candidates = await CaptionTranscriber.installedLocales()
-                try _Concurrency.Task.checkCancellation()
-                if !candidates.isEmpty {
-                    source = try await CaptionEngine.detectLanguage(mediaURL: initial.mediaURL,
-                        audioStreamIndex: initial.audioStreamIndex, timelineOriginUs: initial.timelineOriginUs,
-                        at: 0, candidates: candidates, progress: { [weak task] value in
-                            let percent = value.isFinite ? Int((min(1, max(0, value)) * 100).rounded()) : 0
-                            _Concurrency.Task { @MainActor in
-                                guard let task else { return }
-                                CaptionTaskCenter.shared.preparationChanged(task,
-                                    message: L("captions.status.detectingSample", percent))
-                            }
-                        })
-                }
-                try _Concurrency.Task.checkCancellation()
-                guard source != nil else { throw PreparationError(message: L("captions.error.detectFailed")) }
-            }
-            guard let source else { throw PreparationError(message: L("captions.error.detectFailed")) }
-            config.sourceLocale = source
             let sourceTag = CaptionLanguageTags.fileTag(forTranscriberLocale: source)
             var note: String?
             if let target, sourceTag == CaptionLanguageTags.fileTag(forTargetLanguage: target.minimalIdentifier) {
                 config.targetLanguage = nil
                 note = L("captions.status.speechSameLanguage", Self.languageName(target))
+                task.transcribedOnlyLanguage = Self.languageName(target)
             }
             if let target = config.targetLanguage {
-                CaptionTaskCenter.shared.preparationChanged(task, message: L("captions.status.preparing"))
-                try await Self.ensureTranslationInstalled(source: Locale.Language(identifier: sourceTag), target: target,
-                                                           window: task.presentationWindow)
+                try await Self.ensureTranslationInstalled(source: Locale.Language(identifier: sourceTag), target: target, task: task)
             }
             return .ready(config, note: note)
         }
-        submit(request, context: context)
+        submit(request, context: context, interactive: interactive)
     }
 
     private static func configuration(for context: MediaContext, sourceLocale: Locale,
@@ -366,10 +374,64 @@ final class CaptionsController: NSObject {
         return c
     }
 
-    private func submit(_ request: CaptionTaskCenter.Task, context: MediaContext) {
-        let submitted = center.submit(request)
+    /// Interactive submission while another file is generating asks "stop previous or
+    /// wait for it" first. Automation hooks, and a predecessor that is saving or
+    /// stopping, queue silently (their turn comes within seconds).
+    private func submit(_ request: CaptionTaskCenter.Task, context: MediaContext, interactive: Bool) {
+        if interactive, center.task(forMedia: request.mediaURL) == nil,
+           let predecessor = center.stoppablePredecessor(forMedia: request.mediaURL) {
+            askJumpAhead(of: predecessor, request: request, context: context)
+            return
+        }
+        submitNow(request, ahead: false, context: context)
+    }
+
+    private func submitNow(_ request: CaptionTaskCenter.Task, ahead: Bool, context: MediaContext) {
+        let submitted = center.submit(request, ahead: ahead)
         attach(to: submitted, context: context)
-        if submitted !== request { center.presentStatusDialog(for: submitted, in: context.window) }
+        // Deduplicated and Stop Previous already chosen: the action applied to that request, no extra status dialog.
+        if submitted !== request, !ahead { center.presentStatusDialog(for: submitted, in: context.window) }
+    }
+
+    /// Two buttons: Stop Previous moves ahead and stops it; Wait for It queues normally.
+    /// The dialog follows the predecessor's progress; if it ends first the dialog is
+    /// dismissed and handled as Wait for It (this file starts naturally). Changing media
+    /// or closing the window meanwhile drops the request (the sheet went with the window).
+    private func askJumpAhead(of predecessor: CaptionTaskCenter.Task, request: CaptionTaskCenter.Task,
+                              context: MediaContext) {
+        let gen = sessionGeneration
+        let alert = NSAlert()
+        let wait = alert.addButton(withTitle: L("captions.button.waitForIt"))
+        let stop = alert.addButton(withTitle: L("captions.button.stopPrevious"))
+        stop.hasDestructiveAction = true
+        let window = context.window
+        let refresh: (CaptionTaskCenter.Task) -> Void = { [weak alert, weak self] current in
+            guard let alert, let self else { return }
+            if current.isFinished {
+                window.endSheet(alert.window, returnCode: .alertFirstButtonReturn)
+                return
+            }
+            let content = self.center.jumpAheadContent(predecessor: current, queued: false,
+                                                       othersAhead: !self.center.queue.isEmpty)
+            let previous = (alert.messageText, alert.informativeText, stop.isEnabled)
+            alert.messageText = content.title
+            alert.informativeText = content.message
+            wait.title = content.primaryTitle
+            stop.title = content.secondaryTitle ?? ""
+            stop.isEnabled = content.secondaryEnabled
+            if previous != (alert.messageText, alert.informativeText, stop.isEnabled) { alert.layout() }
+        }
+        refresh(predecessor)
+        let observer = NSObject()
+        center.addListener(CaptionTaskCenter.Listener(owner: observer, onEvents: { _ in }, onProgress: refresh,
+                                                      onFinished: { t, _ in refresh(t) }),
+                           to: predecessor, owner: observer)
+        alert.beginSheetModal(for: window) { [weak self, weak predecessor] resp in
+            guard let self else { return }
+            if let predecessor { self.center.removeListener(owner: observer, from: predecessor) }
+            guard gen == self.sessionGeneration else { return }
+            self.submitNow(request, ahead: resp == .alertSecondButtonReturn, context: context)
+        }
     }
 
     // MARK: - Task attachment
@@ -437,8 +499,16 @@ final class CaptionsController: NSObject {
         guard !t.isRunning else {
             let pct = Int((t.progress * 100).rounded())
             switch t.phase {
-            case .preparing: showStatus(t.preparationMessage ?? t.note ?? L("captions.status.preparing"), in: context)
-            case .downloadingModel: showStatus(L("captions.status.downloading", pct), in: context)
+            case .preparing, .downloadingModel:
+                let text = t.phase == .preparing ? (t.preparationMessage ?? t.note ?? L("captions.status.preparing"))
+                                                 : L("captions.status.downloading", pct)
+                // System downloads can be slow; a user who thinks it is stuck must be able to stop with one click instead of force-quitting the app
+                let stoppable = t.isAwaitingSystemDownload && t.canStop
+                showStatus(text, in: context, actionTitle: stoppable ? L("captions.button.stop") : nil,
+                           onCancel: stoppable ? { [weak self, weak t] in
+                    guard let self, let t else { return }
+                    self.center.stop(t)
+                } : nil)
             case .transcribing(let doneSeconds, let eta):
                 if let eta, eta >= 60 {
                     showStatus(L("captions.status.transcribingETA", pct, SPTimeText.clock(doneSeconds),
@@ -452,13 +522,23 @@ final class CaptionsController: NSObject {
             }
             return
         }
-        if !t.isFinished { showStatus(L("captions.status.queued", center.running?.mediaName ?? ""), in: context) }
+        if !t.isFinished {
+            showStatus(L("captions.status.queued", center.blockingTaskName), in: context,
+                       actionTitle: L("captions.button.dequeue"), onCancel: { [weak self, weak t] in
+                guard let self, let t else { return }
+                self.center.stop(t)
+            })
+        }
     }
 
     private func handleFinished(_ t: CaptionTaskCenter.Task, error: Error?, context: MediaContext) {
         guard task === t else { return }
         if error is CancellationError {
-            hideStatus()
+            if let successor = t.supersededByName {
+                showStatus(L("captions.status.supersededBy", successor), in: context, autoHide: 5)
+            } else {
+                hideStatus()
+            }
             if taskDisplayActive {
                 if displayActive, let core { core.endGeneratedSubtitleTrack() }
                 displayActive = false
@@ -478,14 +558,16 @@ final class CaptionsController: NSObject {
                 self.center.presentSaveRecovery(for: t, in: context.window)
             } : nil)
         } else if let error {
-            showStatus(L("captions.status.failed", error.localizedDescription), in: context, autoHide: 6)
+            showStatus(L("captions.status.failed", CaptionTaskCenter.failureReason(error)), in: context, autoHide: 6)
         } else if let message = t.completionMessage {
             task = nil
             showStatus(message, in: context, autoHide: 5)
         } else {
             updateTaskDisplay(t)
-            if let url = t.sidecarURL {
-                showStatus(L("captions.status.done", url.lastPathComponent), in: context, autoHide: 4)
+            if t.sidecarURL != nil {
+                // The transcription-only explanation is longer, so keep it visible longer.
+                showStatus(CaptionTaskCenter.doneMessage(t), in: context,
+                           autoHide: t.transcribedOnlyLanguage == nil ? 4 : 10)
             }
         }
     }
@@ -551,23 +633,53 @@ final class CaptionsController: NSObject {
 
     // MARK: - Translation assets
 
+    /// When the pack is missing, the system "Download Languages" sheet is shown; it returns as soon as it
+    /// closes, whether the download continues in the background (Done was clicked, or the system resumed
+    /// it after a force quit) or nothing was downloaded at all. The API cannot tell these apart, so after
+    /// the sheet we always wait visibly until the pack is installed: the capsule/dialog say what is being
+    /// waited for and where to check progress, and Stop is one click away. Verified: after a force quit the
+    /// sheet never reappears and the call returns in 9 ms.
+    static let translationPackWaitSeconds = 30 * 60
+
     private static func ensureTranslationInstalled(source: Locale.Language, target: Locale.Language,
-                                                    window: NSWindow?) async throws {
-        let status = await CaptionTranslator.status(source: source, target: target)
+                                                    task: CaptionTaskCenter.Task) async throws {
+        var status = try await CaptionTranslator.status(source: source, target: target)
         try _Concurrency.Task.checkCancellation()
-        switch status {
-        case .installed: return
-        case .supported:
-            try await CaptionDownloadHostLoader.download(source: source, target: target, window: window)
-            try _Concurrency.Task.checkCancellation()
-            // Dismissing the system dialog can succeed without downloading; recheck asset availability.
-            guard await CaptionTranslator.status(source: source, target: target) == .installed else {
-                throw CancellationError()
-            }
-            try _Concurrency.Task.checkCancellation()
-        default:
+        if spDebugEnabled { NSLog("[Captions] 翻译语言包 %@→%@ 状态：%@", source.minimalIdentifier, target.minimalIdentifier, "\(status)") }
+        guard status != .installed else { return }
+        guard status == .supported else {
             throw PreparationError(message: L("captions.error.translationUnsupported", source.minimalIdentifier, target.minimalIdentifier))
         }
+        CaptionTaskCenter.shared.preparationChanged(task, message: L("captions.status.downloadingTranslation"),
+                                                    awaitingSystemDownload: true)
+        do {
+            try await CaptionDownloadHostLoader.download(source: source, target: target, window: task.presentationWindow)
+        } catch {
+            if spDebugEnabled { NSLog("[Captions] 翻译语言包下载宿主抛出：%@", "\(error)") }
+            throw error
+        }
+        try _Concurrency.Task.checkCancellation()
+        status = try await CaptionTranslator.status(source: source, target: target)
+        if spDebugEnabled { NSLog("[Captions] 翻译语言包下载宿主返回，状态：%@", "\(status)") }
+        // The system gives no download progress or failure signal for translation
+        // languages, so a download that silently failed would look like waiting
+        // forever. Give up after a bound and say where to download them instead.
+        let waitStarted = CaptionServiceGuard.clock.now
+        while status == .supported {
+            try _Concurrency.Task.checkCancellation()
+            guard CaptionServiceGuard.clock.now - waitStarted < .seconds(Self.translationPackWaitSeconds) else {
+                throw CaptionTranslator.TranslatorError.notInstalled
+            }
+            CaptionTaskCenter.shared.preparationChanged(task, message: L("captions.status.awaitingTranslationPack"),
+                                                        awaitingSystemDownload: true)
+            try await _Concurrency.Task.sleep(for: .seconds(2))
+            status = try await CaptionTranslator.status(source: source, target: target)
+        }
+        try _Concurrency.Task.checkCancellation()
+        guard status == .installed else {
+            throw PreparationError(message: L("captions.error.translationUnsupported", source.minimalIdentifier, target.minimalIdentifier))
+        }
+        CaptionTaskCenter.shared.preparationChanged(task, message: L("captions.status.preparing"))
     }
 
     // MARK: - Task status capsule
@@ -741,7 +853,7 @@ final class CaptionStatusView: NSView {
 final class CaptionSheet: NSObject {
     enum Mode {
         case subtitle(CaptionsController.SubtitleSource)
-        case speech(Locale?)               // Nil selects automatic language detection.
+        case speech(Locale)
     }
 
     struct Choice {
@@ -775,10 +887,15 @@ final class CaptionSheet: NSObject {
     private var checkingTargetSupport = false
     private var targetWasReset = false
 
+    /// Speech locale identifier chosen for the last generation.
+    static let lastSpeechLocaleKey = "captions.lastSpeechLocale"
+    private let defaults: UserDefaults
+
     init(context: CaptionsController.MediaContext, transcriberLocales: [Locale],
          targetLanguages: [Locale.Language], subtitleSources: [CaptionsController.SubtitleSource],
-         existingSidecars: [URL]) {
+         existingSidecars: [URL], defaults: UserDefaults = .standard) {
         self.context = context
+        self.defaults = defaults
         self.locales = transcriberLocales.sorted { $0.identifier < $1.identifier }
         self.targets = targetLanguages.sorted { $0.minimalIdentifier < $1.minimalIdentifier }
         self.sources = subtitleSources
@@ -786,6 +903,13 @@ final class CaptionSheet: NSObject {
     }
 
     private var subtitleMode: Bool { subtitleRadio.state == .on }
+    private var selectedSpeechLocaleID: String? { languagePopup.selectedItem?.representedObject as? String }
+
+    /// Remember only on confirmation; cancelling keeps the previous choice.
+    private func rememberSpeechLanguage() {
+        guard let localeID = selectedSpeechLocaleID else { return }
+        defaults.set(localeID, forKey: Self.lastSpeechLocaleKey)
+    }
 
     func present(completion: @escaping (Choice?) -> Void) {
         let alert = makeAlert()
@@ -799,9 +923,10 @@ final class CaptionSheet: NSObject {
                 let target = (subtitleTargetPopup.selectedItem?.representedObject as? String).map { Locale.Language(identifier: $0) }
                 completion(Choice(mode: .subtitle(sources[tag]), target: target, useExisting: regen ? nil : existingURL))
             } else {
-                let localeID = languagePopup.selectedItem?.representedObject as? String
+                guard let localeID = selectedSpeechLocaleID else { completion(nil); return }
+                rememberSpeechLanguage()
                 let target = (speechTargetPopup.selectedItem?.representedObject as? String).map { Locale.Language(identifier: $0) }
-                completion(Choice(mode: .speech(localeID.map { Locale(identifier: $0) }), target: target,
+                completion(Choice(mode: .speech(Locale(identifier: localeID)), target: target,
                                   useExisting: regen ? nil : existingURL))
             }
         }
@@ -834,15 +959,20 @@ final class CaptionSheet: NSObject {
             subtitlePopup.lastItem?.tag = i
         }
         if !sources.isEmpty { subtitlePopup.selectItem(at: preselect) }
-        // Offer and preselect automatic speech-language detection.
+        // Audio language is required: a disabled placeholder comes first, and the last used language is preselected.
+        languagePopup.autoenablesItems = false
         languagePopup.removeAllItems()
-        languagePopup.addItem(withTitle: L("captions.language.auto"))
+        languagePopup.addItem(withTitle: L("captions.language.choose"))
         languagePopup.lastItem?.representedObject = nil
+        languagePopup.lastItem?.isEnabled = false
         for l in locales {
             languagePopup.addItem(withTitle: CaptionLanguageNames.speech(l))
             languagePopup.lastItem?.representedObject = l.identifier
         }
-        languagePopup.selectItem(at: 0)
+        let last = defaults.string(forKey: Self.lastSpeechLocaleKey)
+        languagePopup.selectItem(at: languagePopup.itemArray.firstIndex {
+            last != nil && ($0.representedObject as? String) == last
+        } ?? 0)
         // Default to the interface language; speech also offers transcription without translation.
         let uiTag = CaptionLanguageTags.fileTag(forTargetLanguage: context.uiLanguage)
         let uiIdentifier = Locale.Language(identifier: context.uiLanguage).minimalIdentifier
@@ -962,9 +1092,15 @@ final class CaptionSheet: NSObject {
         targetSupportTask = _Concurrency.Task { @MainActor [weak self] in
             let source = Locale(identifier: sourceID).language
             var supported: Set<String> = []
-            for target in targets {
+            for (index, target) in targets.enumerated() {
                 guard !_Concurrency.Task.isCancelled else { return }
-                let status = await CaptionTranslator.status(source: source, target: target)
+                guard let status = try? await CaptionTranslator.status(source: source, target: target) else {
+                    // The service stopped answering: do not grey out what may work,
+                    // and do not wait out every remaining language one by one. The
+                    // run itself checks the pair again.
+                    supported.formUnion(targets[index...].map(\.minimalIdentifier))
+                    break
+                }
                 if status == .installed || status == .supported { supported.insert(target.minimalIdentifier) }
             }
             guard let self, generation == targetSupportGeneration, !_Concurrency.Task.isCancelled else { return }
@@ -1004,14 +1140,16 @@ final class CaptionSheet: NSObject {
                 alert.layout()
             }
         }
-        confirmButton?.isEnabled = !checkingTargetSupport
+        let languageMissing = !subtitleMode && selectedSpeechLocaleID == nil
+        confirmButton?.isEnabled = !checkingTargetSupport && !languageMissing
         let targetID = (subtitleMode ? subtitleTargetPopup : speechTargetPopup).selectedItem?.representedObject as? String
-        let sourceTag = subtitleMode ? nil : (languagePopup.selectedItem?.representedObject as? String)
+        let sourceTag = subtitleMode ? nil : selectedSpeechLocaleID
             .map { CaptionLanguageTags.fileTag(forTranscriberLocale: Locale(identifier: $0)) }
         let targetTag = CaptionSubtitleFiles.effectiveTargetTag(sourceTag: sourceTag,
             targetTag: targetID.map { CaptionLanguageTags.fileTag(forTargetLanguage: $0) })
-        let found = CaptionSubtitleFiles.matchingOutputs(sidecars: existingSidecars, mediaURL: context.mediaURL,
-                                                        sourceTag: sourceTag, targetTag: targetTag)
+        // Without an audio language, any existing output would match, so offer none.
+        let found = languageMissing ? [] : CaptionSubtitleFiles.matchingOutputs(sidecars: existingSidecars,
+            mediaURL: context.mediaURL, sourceTag: sourceTag, targetTag: targetTag)
         existingURL = found.first
         guard let ex = existingURL else {
             existingHint.stringValue = ""

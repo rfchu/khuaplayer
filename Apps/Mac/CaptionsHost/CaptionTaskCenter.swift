@@ -30,10 +30,18 @@ final class CaptionTaskCenter {
         fileprivate(set) var isFinished = false
         fileprivate(set) var isStopping = false
         fileprivate(set) var isWaitingForPlayback = false
+        /// A system model download is in flight (speech model or translation
+        /// languages). The system ignores cancellation and finishes on its own, so
+        /// Stop hands the running slot back immediately instead of waiting for it.
+        fileprivate(set) var isAwaitingSystemDownload = false
         fileprivate(set) var error: Error?
         fileprivate(set) var hasStarted = false
         fileprivate(set) var completionMessage: String?
+        /// Set when Stop Previous displaced this task, so the stopped capsule can name the successor.
+        fileprivate(set) var supersededByName: String?
         var note: String?
+        /// Set when translation was requested but the audio language matched the target, so the result is transcription only.
+        var transcribedOnlyLanguage: String?
         var preparationMessage: String?
         weak var presentationWindow: NSWindow?
         fileprivate var prepare: (@MainActor (Task) async throws -> Prepared)?
@@ -86,6 +94,7 @@ final class CaptionTaskCenter {
     private(set) var queue: [Task] = []
     /// The latest result completed without a visible task capsule; clear it when a new task starts.
     private(set) var lastOutcome: (name: String, error: Error?)?
+
     private(set) var recoverableSaves: [Task] = []
     private(set) var savingRecovery: Task?
     private static let recoveryIO = DispatchQueue(label: "dev.khuaplayer.captions.recovery", qos: .utility)
@@ -111,7 +120,9 @@ final class CaptionTaskCenter {
 
     var backgroundTask: Task? { running ?? savingRecovery ?? recoverableSaves.last }
 
-    nonisolated static func key(for url: URL) -> String { url.standardizedFileURL.path }
+    nonisolated static func key(for url: URL) -> String {
+        url.isFileURL ? url.standardizedFileURL.path : url.absoluteString
+    }
 
     func task(forMedia url: URL) -> Task? {
         let k = Self.key(for: url)
@@ -121,14 +132,46 @@ final class CaptionTaskCenter {
 
     // MARK: - Submission and cancellation
 
-    /// Enqueue or start immediately. Reuse an existing task for the same media.
+    /// Enqueue; start immediately when idle. An existing task for the same media
+    /// is returned instead (the caller shows its status dialog). `ahead` means the
+    /// person chose Stop Previous: this request moves to the front and the running
+    /// task is stopped.
     @discardableResult
-    func submit(_ task: Task) -> Task {
+    func submit(_ task: Task, ahead: Bool = false) -> Task {
         CaptionNotificationManager.shared.requestAuthorizationIfNeeded()
-        if let existing = self.task(forMedia: task.mediaURL) { return existing }
+        if let existing = self.task(forMedia: task.mediaURL) {
+            // Another window just queued the same file: the Stop Previous choice still applies to that request.
+            if ahead { jumpAhead(existing) }
+            return existing
+        }
         queue.append(task)
+        if ahead { jumpAhead(task) }
         startNextIfIdle()
         return task
+    }
+
+    /// Stop Previous: move the queued task to the front and stop the running one. The
+    /// slot is handed over only after it physically exits (same as `stop`). A running
+    /// task that is saving is never interrupted; the moved task starts once it finishes.
+    func jumpAhead(_ task: Task) {
+        guard !task.isFinished, !task.isRunning, let current = running, current.mediaKey != task.mediaKey else { return }
+        queue.removeAll { $0 === task }
+        queue.insert(task, at: 0)
+        guard current.canStop else { return }
+        current.supersededByName = task.mediaName
+        stop(current)
+    }
+
+    /// Whom a queued task waits for: the running task, otherwise the same-file save
+    /// cleanup blocking the head of the queue. Shared by the dialog fallback and the capsule.
+    var blockingTaskName: String { (running ?? savingRecovery)?.mediaName ?? "" }
+
+    /// Whether a new request should ask "stop previous or wait": another file is
+    /// running and can be stopped right now. Saving/stopping tasks yield within
+    /// seconds, so those requests queue silently.
+    func stoppablePredecessor(forMedia url: URL) -> Task? {
+        guard let current = running, current.mediaKey != Self.key(for: url), current.canStop else { return nil }
+        return current
     }
 
     /// Reflect stop immediately in the UI, but hold the slot until preparation
@@ -145,7 +188,14 @@ final class CaptionTaskCenter {
             }
             task.isStopping = true
             task.preparationTask?.cancel()
-            notifyProgress(task)
+            // Stop always hands the slot back at once. Waiting for the work to exit
+            // let one stuck source hold every later request hostage: system model
+            // downloads ignore cancellation (verified on macOS 26), and a read on an
+            // unreachable network volume cannot be interrupted once it is in the
+            // kernel. A stopped engine never writes (stop is decided under the same
+            // lock as the final commit), and its late callbacks are detached in
+            // finish, so the orphaned work only drains in the background.
+            finish(task, error: CancellationError())
         } else {
             queue.removeAll { $0 === task }
             finish(task, error: CancellationError())
@@ -162,6 +212,8 @@ final class CaptionTaskCenter {
         task.hasStarted = true
         lastOutcome = nil
         notifyProgress(task)
+        // Queued capsules name the task they wait for: refresh them when the slot changes hands.
+        for queued in queue { notifyProgress(queued) }
         guard !task.isStopping else { finish(task, error: CancellationError()); return }
         guard let prepare = task.prepare else {
             startEngine(task)
@@ -172,6 +224,7 @@ final class CaptionTaskCenter {
             do {
                 try _Concurrency.Task.checkCancellation()
                 let prepared = try await prepare(task)
+                guard !task.isFinished else { return } // stopped while preparing
                 try _Concurrency.Task.checkCancellation()
                 task.prepare = nil
                 task.preparationTask = nil
@@ -202,9 +255,10 @@ final class CaptionTaskCenter {
     }
 
     /// Preparation state updates only the UI, without extra computation or synchronous waits.
-    func preparationChanged(_ task: Task, message: String) {
+    func preparationChanged(_ task: Task, message: String, awaitingSystemDownload: Bool = false) {
         guard running === task, task.engine == nil, task.prepare != nil, !task.isStopping else { return }
         task.preparationMessage = message
+        task.isAwaitingSystemDownload = awaitingSystemDownload
         notifyProgress(task)
     }
 
@@ -223,6 +277,8 @@ final class CaptionTaskCenter {
             task.progress = p
             task.phase = phase
             task.eta = nil
+            if case .downloadingModel = phase { task.isAwaitingSystemDownload = true }
+            else { task.isAwaitingSystemDownload = false }
             let pct = Int((p * 100).rounded())
             switch phase {
             case .transcribing(_, let eta):
@@ -254,7 +310,11 @@ final class CaptionTaskCenter {
         guard !task.isFinished else { return }
         task.isFinished = true
         task.isWaitingForPlayback = false
+        task.isAwaitingSystemDownload = false
         task.error = error
+        if ProcessInfo.processInfo.environment["SP_DEBUG"] != nil {
+            NSLog("[Captions] 任务结束 %@：%@", task.mediaName, error.map { "\($0)" } ?? "成功")
+        }
         // Finished windows need display events and output names, not the ASR
         // words, translation caches, file-source cues or executor graph.
         if let engine = task.engine {
@@ -404,7 +464,7 @@ final class CaptionTaskCenter {
                 } catch {
                     let failure = NSAlert()
                     failure.messageText = L("captions.save.title")
-                    failure.informativeText = error.localizedDescription
+                    failure.informativeText = Self.failureReason(error)
                     if let window, window.isVisible { failure.beginSheetModal(for: window, completionHandler: nil) }
                     else { failure.runModal() }
                 }
@@ -484,6 +544,29 @@ final class CaptionTaskCenter {
         var primaryTitle: String
         var secondaryTitle: String?
         var secondaryEnabled: Bool
+        /// The secondary button discards another task's progress (Stop Previous): use the
+        /// system destructive style.
+        var secondaryDestructive = false
+    }
+
+    /// "Stop previous or wait for it": the same question before submitting a new
+    /// request and after it is queued; only the title differs. The two sentences of
+    /// the body map one-to-one onto the two buttons. `othersAhead` = other tasks are
+    /// queued ahead besides the running one: the predecessor's remaining time is not
+    /// this file's wait, so it is not shown.
+    func jumpAheadContent(predecessor: Task, queued: Bool, othersAhead: Bool = false) -> DialogContent {
+        let pct = Self.percentage(predecessor.progress)
+        let title = queued ? L("captions.dialog.behindTitle", predecessor.mediaName, pct)
+                           : L("captions.dialog.stillGeneratingTitle", predecessor.mediaName, pct)
+        let message: String
+        if !othersAhead, let eta = predecessor.eta, eta.isFinite, eta >= 60 {
+            message = L("captions.dialog.jumpAheadETA", Self.formatETA(eta))
+        } else {
+            message = L("captions.dialog.jumpAhead")
+        }
+        return DialogContent(title: title, message: message, primaryTitle: L("captions.button.waitForIt"),
+                             secondaryTitle: L("captions.button.stopPrevious"),
+                             secondaryEnabled: predecessor.canStop, secondaryDestructive: true)
     }
 
     /// The same value configures the live alert and is checked by state tests.
@@ -496,14 +579,21 @@ final class CaptionTaskCenter {
             let title: String
             if task.error is CancellationError { title = L("captions.status.stopped") }
             else if let save = task.error as? CaptionSaveError { title = Self.saveFailureMessage(save) }
-            else if let error = task.error { title = L("captions.status.failed", error.localizedDescription) }
-            else { title = task.completionMessage ?? L("captions.status.done", task.sidecarURL?.lastPathComponent ?? task.mediaName) }
+            else if let error = task.error { title = L("captions.status.failed", Self.failureReason(error)) }
+            else { title = task.completionMessage ?? Self.doneMessage(task) }
             return DialogContent(title: title, message: "", primaryTitle: L("captions.button.done"),
                                  secondaryTitle: nil, secondaryEnabled: false)
         }
         if !task.isRunning {
+            // Behind another file: ask "stop previous or wait for it". With nothing running
+            // (only blocked by the same file's save cleanup) fall back to Keep Waiting /
+            // Remove from Queue.
+            if let current = running, current.mediaKey != task.mediaKey {
+                return jumpAheadContent(predecessor: current, queued: true,
+                                        othersAhead: (queue.firstIndex { $0 === task } ?? 0) > 0)
+            }
             return DialogContent(title: L("captions.dialog.queuedTitle", task.mediaName),
-                                 message: L("captions.dialog.queued", running?.mediaName ?? ""),
+                                 message: L("captions.dialog.queued", blockingTaskName),
                                  primaryTitle: L("captions.button.keepWaiting"),
                                  secondaryTitle: L("captions.button.dequeue"), secondaryEnabled: task.canStop)
         }
@@ -517,6 +607,10 @@ final class CaptionTaskCenter {
                 message = L("captions.dialog.running", Self.percentage(task.progress))
                 if let eta = task.eta, eta.isFinite, eta >= 60 { message += L("captions.dialog.eta", Self.formatETA(eta)) }
             }
+            if task.isAwaitingSystemDownload {
+                message += "\n" + (task.engine == nil ? L("captions.dialog.translationDownloadHint")
+                                                      : L("captions.dialog.speechDownloadHint"))
+            }
             message += "\n" + L("captions.dialog.stopLoses")
         }
         return DialogContent(title: L("captions.dialog.runningTitle", task.mediaName), message: message,
@@ -526,6 +620,62 @@ final class CaptionTaskCenter {
 
     private static func percentage(_ progress: Double) -> Int {
         progress.isFinite ? Int((min(1, max(0, progress)) * 100).rounded()) : 0
+    }
+
+    /// Success message. A transcription-only result explains why there is no translation and how to correct a wrong audio language.
+    static func doneMessage(_ task: Task) -> String {
+        let name = task.sidecarURL?.lastPathComponent ?? task.mediaName
+        guard let language = task.transcribedOnlyLanguage else { return L("captions.status.done", name) }
+        return L("captions.status.doneTranscribedOnly", name, language)
+    }
+
+    /// One place turns any failure into a sentence a user can act on. Our own
+    /// errors already say what happened; system and FFmpeg errors are mapped by
+    /// cause (file gone, no access, volume unreachable, incomplete download,
+    /// service failure, network) instead of surfacing "error 1." or an errno.
+    static func failureReason(_ error: Error) -> String {
+        if let save = error as? CaptionSaveError { return saveFailureMessage(save) }
+        let ns = error as NSError
+        switch ns.domain {
+        case "SPCaptionSource":
+            return ns.code == 2 ? L("captions.error.sourceGrowing") : L("captions.error.sourceIncomplete")
+        case "SPCaptionAudioReader", "SPCaptionSubtitleReader":
+            // FFmpeg codes: AVERROR(e) == -e; tagged codes are negative FourCCs.
+            switch -ns.code {
+            case Int(ENOENT): return L("captions.error.mediaMissing")
+            case Int(EACCES), Int(EPERM): return L("captions.error.mediaNoPermission")
+            case Int(EIO), Int(ETIMEDOUT), Int(ENXIO), Int(ENOTCONN), Int(EHOSTDOWN), Int(EHOSTUNREACH),
+                 Int(ENETDOWN), Int(ENETUNREACH), Int(ESTALE), Int(ENODEV):
+                return L("captions.error.mediaUnreachable")
+            default: break
+            }
+            if ns.code == -(0xF8 | 0x53 << 8 | 0x54 << 16 | 0x52 << 24) { // AVERROR_STREAM_NOT_FOUND = FFERRTAG(0xF8,'S','T','R')
+                return ns.domain == "SPCaptionAudioReader" ? L("captions.error.noAudioTrack") : L("captions.error.mediaDamaged")
+            }
+            return L("captions.error.mediaDamaged")
+        case NSPOSIXErrorDomain:
+            switch Int32(ns.code) {
+            case ENOENT: return L("captions.error.mediaMissing")
+            case EACCES, EPERM: return L("captions.error.mediaNoPermission")
+            default: return L("captions.error.mediaUnreachable")
+            }
+        case NSCocoaErrorDomain where ns.code == 4097 || ns.code == 4099: // XPC interrupted / invalid
+            return L("captions.error.serviceUnresponsive")
+        case NSCocoaErrorDomain where (NSFileReadNoSuchFileError == ns.code || NSFileNoSuchFileError == ns.code):
+            return L("captions.error.mediaMissing")
+        case NSCocoaErrorDomain where ns.code == NSFileReadNoPermissionError:
+            return L("captions.error.mediaNoPermission")
+        case NSCocoaErrorDomain where (256...511).contains(ns.code): // NSFileReadErrorMinimum...Maximum
+            return L("captions.error.mediaUnreachable")
+        case NSURLErrorDomain:
+            return L("captions.error.network")
+        case "SFSpeechErrorDomain", "kAFAssistantErrorDomain", "SpeechAnalyzerErrorDomain":
+            return L("captions.error.speechService", ns.localizedDescription)
+        default:
+            if ns.domain.hasPrefix("Translation") { return L("captions.error.translationService", ns.localizedDescription) }
+            if ns.domain.hasPrefix("Speech") { return L("captions.error.speechService", ns.localizedDescription) }
+            return error.localizedDescription
+        }
     }
 
     static func saveFailureMessage(_ error: CaptionSaveError) -> String {
@@ -560,6 +710,7 @@ final class CaptionTaskCenter {
             stop.title = content.secondaryTitle ?? ""
             stop.isEnabled = content.secondaryEnabled
             stop.isHidden = content.secondaryTitle == nil
+            stop.hasDestructiveAction = content.secondaryDestructive
             if previous != (alert.messageText, alert.informativeText, keep.title, stop.title) {
                 alert.layout()
             }
@@ -568,16 +719,59 @@ final class CaptionTaskCenter {
         // Keep an already-open dialog truthful across saving/completion as well
         // as rechecking cancellation atomically when the action is delivered.
         let observer = NSObject()
-        addListener(Listener(owner: observer, onEvents: { _ in }, onProgress: refresh,
-                             onFinished: { task, _ in refresh(task) }), to: task, owner: observer)
-        let handle: (NSApplication.ModalResponse) -> Void = { [weak self, weak task] resp in
+        let seenPredecessor = observeStatusDialog(for: task, owner: observer, refresh: refresh) { [weak alert] in
+            guard let alert else { return }
+            if let window { window.endSheet(alert.window, returnCode: .alertFirstButtonReturn) }
+            else { NSApp.abortModal() }
+        }
+        let handle: (NSApplication.ModalResponse) -> Void = { [weak self, weak task, weak seenPredecessor] resp in
             guard let self, let task else { return }
             self.removeListener(owner: observer, from: task)
+            if let seenPredecessor { self.removeListener(owner: observer, from: seenPredecessor) }
             guard resp == .alertSecondButtonReturn else { return }
-            self.stop(task)
+            self.performSecondaryAction(for: task, seenPredecessor: seenPredecessor)
         }
         if let window { alert.beginSheetModal(for: window, completionHandler: handle) }
         else { handle(alert.runModal()) }
+    }
+
+    /// Status dialog subscription (no UI, testable): changes to this task refresh the
+    /// content; when queued behind another file, that predecessor's progress refreshes
+    /// too and its end dismisses the dialog. The dialog answers a question about that
+    /// one task only; once it is gone the question is gone, and reopening the menu asks
+    /// about the new predecessor. Likewise, a dialog opened with no predecessor (blocked
+    /// only by save cleanup) is dismissed when one appears. Returns the predecessor seen
+    /// at open time (the secondary button acts only on it).
+    @discardableResult
+    func observeStatusDialog(for task: Task, owner: AnyObject, refresh: @escaping (Task) -> Void,
+                             dismiss: @escaping () -> Void) -> Task? {
+        let queuedWithoutPredecessor = !task.isRunning && !task.isFinished && running == nil
+        addListener(Listener(owner: owner, onEvents: { _ in }, onProgress: { [weak self] task in
+            if queuedWithoutPredecessor, let self, self.running != nil, !task.isRunning, !task.isFinished {
+                dismiss()
+                return
+            }
+            refresh(task)
+        }, onFinished: { task, _ in refresh(task) }), to: task, owner: owner)
+        guard !task.isRunning, !task.isFinished, let predecessor = running,
+              predecessor.mediaKey != task.mediaKey else { return nil }
+        addListener(Listener(owner: owner, onEvents: { _ in }, onProgress: { [weak task] _ in
+            if let task { refresh(task) }
+        }, onFinished: { _, _ in dismiss() }), to: predecessor, owner: owner)
+        return predecessor
+    }
+
+    /// The secondary button acts only on the task whose name the person saw: opened
+    /// behind `seenPredecessor`, it stops that task and moves ahead only while it is
+    /// still running, and does nothing once the slot changed hands. Opened for a running
+    /// task, or one blocked only by save cleanup, it stops or dequeues the task itself.
+    func performSecondaryAction(for task: Task, seenPredecessor: Task?) {
+        if let seenPredecessor {
+            guard running === seenPredecessor, !task.isRunning, !task.isFinished else { return }
+            jumpAhead(task)
+        } else {
+            stop(task)
+        }
     }
 
     /// Confirm quitting once while work remains. True permits termination.

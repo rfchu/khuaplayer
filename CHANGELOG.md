@@ -2,21 +2,40 @@
 
 All notable public releases will be documented here.
 
-## Unreleased
+## 0.9.1
+
+- Merged upstream Khua Player 0.7.0 through 0.9.0 improvements (native Dolby Vision
+  playback, Blu-ray PGS subtitles, external subtitle autoload switch, audio-language
+  selection, and sync/reliability fixes).
+- Retained and adapted Open URL network video streaming (`http://`, `https://`,
+  `rtmp://`, `rtsp://`) with native libavformat I/O and reconnect options.
+- Retained and adapted AI subtitle generation, sandboxed SHA-256 fingerprint caching,
+  instant cache reuse, and "Export Subtitle..." export for network streams.
+- Retained background completion macOS notifications (`UNUserNotificationCenter`),
+  window close confirmation prompts, and partial subtitle preservation (`*.part.srt`).
+- Improved caption task identity keys and reader retry paths for non-file network URLs.
+
+## 0.9.0
+
+- Added Blu-ray PGS subtitles: .sup files and tracks embedded in MKV and M2TS
+  videos.
+- Added a Subtitles menu option to turn automatic loading of external subtitles
+  on or off.
+- Better audio/video sync when seeking, changing speed, or opening TS and AVI
+  files, with more reliable resume and recovery from read errors.
+- Fixed audio and frame-rate problems in some MKV, MPEG, and RMVB files.
+- Fixed a crash with some UTF-16 subtitles, subtitles loading for the wrong
+  video, and misplaced ASS subtitles in letterboxed video.
+- More reliable subtitle generation and translation, with audio-language
+  selection and clearer errors.
 
 ## 0.7.0
 
-- Added Open URL network video streaming support (`http://`, `https://`, `rtmp://`, `rtsp://`)
-  with native libavformat streaming, reconnect options, and direct URL loading.
-- Added AI subtitle generation and translation for network streaming video.
-- Added sandboxed subtitle caching for network media using canonical URL fingerprints
-  with dynamic parameter/token stripping.
-- Added automatic detection and instant reuse of cached subtitles on re-opening network streams.
-- Added "Export Subtitle..." menu action to save active subtitles as local `.srt` files.
-- Added background completion macOS system notifications (`UNUserNotificationCenter`) for unattended transcription.
-- Added window close confirmation sheet with options to continue in background or stop and save partial progress.
-- Added partial subtitle preservation (`*.part.srt`) on cancellation, task stop, or application exit.
-- Added full localization for all new network streaming and subtitle export features across all 17 languages.
+- Improved Dolby Vision playback, thumbnails, and Motion+ compatibility.
+- Faster video opening and more reliable playback from network drives.
+- Fixed incorrect orientation in some videos.
+- More control over subtitle generation: wait for the current task or stop it
+  when switching videos.
 
 ## 0.6.1
 
